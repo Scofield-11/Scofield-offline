@@ -3,7 +3,8 @@ import { VocabContext } from '../context/VocabContext';
 import { toast } from 'react-toastify';
 import confetti from 'canvas-confetti';
 import api, { importDataFromJson } from '../api/axiosConfig';
-import { AnimatePresence } from 'framer-motion';
+import { AnimatePresence, useReducedMotion } from 'framer-motion';
+import { isImeEvent } from '../utils/keyboard';
 import { BookMarked, Maximize2, Minimize2, ArrowLeft, CheckCircle2, X, Calendar } from 'lucide-react';
 import TestSetup from './TestSetup';
 import TestResult from './TestResult';
@@ -15,6 +16,11 @@ import { createComprehensiveQuestion, gradeComprehensive, getAnswerStatus, getFi
 
 
 function TestMode() {
+  const reducedMotion = useReducedMotion();
+  const scrollBehavior = reducedMotion ? 'instant' : 'smooth';
+  const [autoAdvance, setAutoAdvance] = useState(false);
+  const composingInput = useRef(null);
+  const submitRef = useRef(null);
   const { sets, setSets, loading, fetchSets } = useContext(VocabContext);
   const [selectedSetId, setSelectedSetId] = useState('');
   const [allData, setAllData] = useState([]); 
@@ -86,6 +92,23 @@ function TestMode() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const containerRef = useRef(null);
   const questionStripRef = useRef(null);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const container = containerRef.current;
+    if (!isTestStarted || isTestFinished || !container || !viewport) return;
+    const fitKeyboard = () => {
+      const covered = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
+      container.style.setProperty('--exam-keyboard-inset', `${covered}px`);
+      const focused = document.activeElement;
+      if (covered > 0 && container.contains(focused) && focused.matches('.test-question-card input')) {
+        focused.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+    };
+    fitKeyboard();
+    viewport.addEventListener('resize', fitKeyboard);
+    return () => viewport.removeEventListener('resize', fitKeyboard);
+  }, [isTestStarted, isTestFinished]);
 
   const [showExitModal, setShowExitModal] = useState(false);
   const [showSubmitModal, setShowSubmitModal] = useState(false);
@@ -409,7 +432,6 @@ function TestMode() {
   };
 
   const handleAnswerChange = (index, value, field) => {
-    vibrate(20);
     setQuestions((previous) => previous.map((q, idx) => idx === index ? {
       ...q, userAnswer: field ? { ...q.userAnswer, [field]: value } : value,
     } : q));
@@ -420,7 +442,7 @@ function TestMode() {
       const btnEl = stripEl.children[index];
       if (btnEl) {
         const scrollLeft = btnEl.offsetLeft - stripEl.clientWidth / 2 + btnEl.clientWidth / 2;
-        stripEl.scrollTo({ left: scrollLeft, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        stripEl.scrollTo({ left: scrollLeft, behavior: scrollBehavior });
       }
     }
   };
@@ -522,8 +544,39 @@ function TestMode() {
   const scrollToQuestion = (idx) => {
     const element = document.getElementById(`test-question-${idx}`);
     if (element) {
-      element.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      element.scrollIntoView({ block: 'start', behavior: scrollBehavior });
     }
+  };
+
+  const focusAnswer = (element) => {
+    element.focus({ preventScroll: true });
+    element.scrollIntoView({ block: 'center', behavior: scrollBehavior });
+  };
+
+  const advanceQuestion = (index) => {
+    const nextCard = document.getElementById(`test-question-${index + 1}`);
+    if (nextCard) {
+      const input = nextCard.querySelector('input');
+      if (input) focusAnswer(input);
+      else {
+        nextCard.querySelector('button')?.focus({ preventScroll: true });
+        scrollToQuestion(index + 1);
+      }
+    } else if (submitRef.current) {
+      focusAnswer(submitRef.current);
+    }
+  };
+
+  const advanceOnEnter = (event, index) => {
+    const input = event.target;
+    if (event.key !== 'Enter' || input.tagName !== 'INPUT' ||
+        composingInput.current === input || isImeEvent(event)) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    const fields = Array.from(event.currentTarget.querySelectorAll('input'));
+    const nextField = fields[fields.indexOf(input) + 1];
+    if (nextField) focusAnswer(nextField);
+    else advanceQuestion(index);
   };
 
   if (loading) return (
@@ -701,6 +754,7 @@ function TestMode() {
           selectedSetId={selectedSetId} setSelectedSetId={setSelectedSetId}
           questionCount={questionCount} setQuestionCount={setQuestionCount} poolSize={effectivePoolSize}
           questionFormat={questionFormat} setQuestionFormat={setQuestionFormat}
+          autoAdvance={autoAdvance} setAutoAdvance={setAutoAdvance}
           isReversed={isReversed} setIsReversed={setIsReversed}
           kanjiFront={kanjiFront} setKanjiFront={setKanjiFront}
           kanjiBack={kanjiBack} setKanjiBack={setKanjiBack}
@@ -838,6 +892,10 @@ function TestMode() {
           {questions.map((q, idx) => (
             <div
               id={`test-question-${idx}`}
+              onCompositionStart={(event) => { composingInput.current = event.target; }}
+              onCompositionEnd={() => { composingInput.current = null; }}
+              onBlur={() => { composingInput.current = null; }}
+              onKeyDown={(event) => advanceOnEnter(event, idx)}
               key={idx}
               className="card border-0 mb-3 rounded-4 fade-in-slide test-question-card"
             >
@@ -858,12 +916,7 @@ function TestMode() {
                 {q.type === 'comprehensive' ? (
                   <ComprehensiveQuestion question={q} index={idx}
                     onChange={(field, value) => handleAnswerChange(idx, value, field)}
-                    onNext={() => {
-                      if (idx + 1 < questions.length) {
-                        scrollToQuestion(idx + 1);
-                        document.getElementById(`comprehensive-${idx + 1}-hanviet`)?.focus({ preventScroll: true });
-                      }
-                    }} />
+                    isLast={idx === questions.length - 1} />
                 ) : q.type === 'choice' ? (
                   <div className="row g-2 g-md-3 mt-1">
                     {q.options.map((opt, oIdx) => {
@@ -875,7 +928,12 @@ function TestMode() {
                             className={`btn w-100 text-start p-3 fw-semibold test-option-btn ${
                               isSelected ? 'selected' : ''
                             }`}
-                            onClick={() => handleAnswerChange(idx, opt)}
+                            aria-pressed={isSelected}
+                            onClick={() => {
+                              vibrate(20);
+                              handleAnswerChange(idx, opt);
+                              if (autoAdvance) advanceQuestion(idx);
+                            }}
                           >
                             <span className="test-option-badge">{optionLabel}</span>
                             <span className="text-wrap flex-grow-1">{opt}</span>
@@ -888,6 +946,8 @@ function TestMode() {
                   <div className="mt-3">
                     <input
                       type="text"
+                      aria-label={`Đáp án câu ${idx + 1}`}
+                      enterKeyHint={idx === questions.length - 1 ? 'done' : 'next'}
                       className="form-control form-control-lg py-3 px-3 fw-bold d-print-none shadow-sm rounded-4 text-center"
                       placeholder="Gõ đáp án chính xác vào đây..."
                       value={q.userAnswer}
@@ -921,6 +981,8 @@ function TestMode() {
               <button
                 className="btn btn-success btn-touch flex-grow-1 shadow-sm d-flex align-items-center justify-content-center gap-1.5 fw-bold"
                 onClick={handleAttemptSubmit}
+                ref={submitRef}
+                onKeyDown={(event) => { if (event.key === 'Enter' && event.repeat) event.preventDefault(); }}
               >
                 <CheckCircle2 size={16} />
                 <span>Nộp bài ngay ({answeredCount}/{questions.length})</span>

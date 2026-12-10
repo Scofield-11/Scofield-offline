@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useContext, useRef } from 'react';
+import React, { useState, useEffect, useEffectEvent, useContext, useRef } from 'react';
 import { VocabContext } from '../context/VocabContext';
 import { toast } from 'react-toastify';
 import LoadingSkeleton from './LoadingSkeleton';
 import confetti from 'canvas-confetti';
 import api from '../api/axiosConfig';
 import { playSound, speakText } from '../utils/audio';
+import { isImeEvent } from '../utils/keyboard';
+import { useStudyTime } from './useStudyTime';
 import SetSelector from './SetSelector';
 import GameModeSelector from './GameModeSelector';
 import VocabularyAnswerDetail from './VocabularyAnswerDetail';
@@ -88,7 +90,13 @@ function LearnMode() {
   const containerRef = useRef(null);
   const timerRef = useRef(null);
   const typingInputRef = useRef(null);
-  const inputLockRef = useRef(false);
+  const composing = useRef(false);
+  const discardCompositionTail = useRef(false);
+  const lastComposition = useRef('');
+  const feedbackRef = useRef(null);
+  const [autoRead, setAutoRead] = useState(false);
+  const [showTime, setShowTime] = useState(true);
+  const studyTime = useStudyTime(isStarted && !isFinished);
 
   useEffect(() => {
     return () => {
@@ -312,7 +320,7 @@ function LearnMode() {
         try {
           const res = await api.get(`/sets/${s.id}`);
           return res.data;
-        } catch (e) {
+        } catch {
           return s;
         }
       })
@@ -421,12 +429,8 @@ function LearnMode() {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    // Khóa input tạm thời và ép đóng phiên gõ IME (tránh nhân đôi ちち -> ちちちち trên mobile)
-    inputLockRef.current = true;
-    if (typingInputRef.current) {
-      typingInputRef.current.value = '';
-      typingInputRef.current.blur();
-    }
+    composing.current = false;
+    discardCompositionTail.current = true;
     setSelectedCorrectId(null);
     setFeedback(null);
     setInputText('');
@@ -559,21 +563,14 @@ function LearnMode() {
       .includes(cleanedInput);
   };
 
-  const handleTypeSubmit = (e) => {
-    e.preventDefault();
+  const handleTypeSubmit = () => {
+    if (composing.current) return;
     const currentWord = currentRoundWords[currentWordIndex];
     const correctAnsStr = getAnswerText(currentWord);
     const submittedValue = inputText;
 
-    // Ngắt ngay composition của bộ gõ IME trước khi chuyển câu
-    inputLockRef.current = true;
-    if (typingInputRef.current) {
-      typingInputRef.current.blur();
-      typingInputRef.current.value = '';
-    }
-    setInputText('');
-
     if (checkFuzzyMatch(submittedValue, correctAnsStr)) {
+      typingInputRef.current?.focus({ preventScroll: true });
       handleCorrectAnswer(currentWord);
     } else {
       handleWrongAnswer(currentWord, correctAnsStr, submittedValue.trim() || '(Để trống)');
@@ -587,65 +584,52 @@ function LearnMode() {
       handleNextAfterFeedback();
       return;
     }
-    inputLockRef.current = true;
-    if (typingInputRef.current) {
-      typingInputRef.current.blur();
-      typingInputRef.current.value = '';
-    }
+    composing.current = false;
     setInputText('');
     const currentWord = currentRoundWords[currentWordIndex];
     handleWrongAnswer(currentWord, getAnswerText(currentWord), 'Chưa nhớ từ này');
   };
 
-  // Mở khóa input, làm sạch giá trị thừa của IME và tự động focus khi sang từ mới ở chế độ gõ
+  const readQuestion = useEffectEvent(() => {
+    playAudio(getQuestionText(currentRoundWords[currentWordIndex]), 'normal', 'question');
+  });
   useEffect(() => {
-    if (!isStarted || isFinished || feedback || mode !== 'typing') {
-      inputLockRef.current = false;
+    if (autoRead && isStarted && !isFinished && !feedback) readQuestion();
+  }, [autoRead, isStarted, isFinished, feedback, mode, currentRoundIndex, currentWordIndex]);
+
+  const handleStudyKey = useEffectEvent((e) => {
+    if (!isStarted || isFinished || e.defaultPrevented || e.ctrlKey || e.metaKey ||
+        e.shiftKey || isImeEvent(e) || composing.current) return;
+    const target = e.target;
+    if (!(target instanceof Element) ||
+        (target !== document.body && !containerRef.current?.contains(target)) ||
+        target.closest('[role="dialog"], [contenteditable="true"], textarea, select')) return;
+    if (feedback) {
+      if (e.key !== 'Enter' || e.altKey) return;
+      if (target.closest('button, a, input') && !feedbackRef.current?.contains(target)) return;
+      e.preventDefault();
+      if (!e.repeat) handleNextAfterFeedback();
       return;
     }
-    setInputText('');
-    const focusTimer = setTimeout(() => {
-      inputLockRef.current = false;
-      if (typingInputRef.current) {
-        typingInputRef.current.value = '';
-        typingInputRef.current.focus({ preventScroll: true });
+    if (e.repeat) return;
+    if (e.altKey) {
+      if (e.code === 'KeyK') {
+        e.preventDefault();
+        handleDontKnow();
       }
-    }, 50);
-    return () => clearTimeout(focusTimer);
-  }, [isStarted, isFinished, feedback, mode, currentWordIndex, currentRoundIndex]);
-
+      return;
+    }
+    if (mode === 'choice') {
+      const option = options[Number(e.key) - 1];
+      if (option) handleChoiceSubmit(option);
+    } else if (e.key.length === 1 && e.key !== ' ' && document.activeElement !== typingInputRef.current) {
+      typingInputRef.current?.focus({ preventScroll: true });
+    }
+  });
   useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (!isStarted || isFinished || feedback) return;
-
-      if (mode === 'choice') {
-        const key = parseInt(e.key, 10);
-        if (key >= 1 && key <= options.length) {
-          if (selectedCorrectId !== null) {
-            if (timerRef.current) clearTimeout(timerRef.current);
-            setSelectedCorrectId(null);
-            handleNextAfterFeedback();
-          } else {
-            handleChoiceSubmit(options[key - 1]);
-          }
-        }
-      } else if (mode === 'typing') {
-        // Tự động focus vào ô nhập ngay khi người dùng gõ phím mà không cần click chuột trước
-        if (
-          typingInputRef.current &&
-          document.activeElement !== typingInputRef.current &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !e.altKey &&
-          e.key.length === 1
-        ) {
-          typingInputRef.current.focus({ preventScroll: true });
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isStarted, isFinished, feedback, mode, options, currentRoundWords, currentWordIndex, selectedCorrectId]);
+    window.addEventListener('keydown', handleStudyKey);
+    return () => window.removeEventListener('keydown', handleStudyKey);
+  }, []);
 
   const poolSize = React.useMemo(() => {
     return targetSets.reduce(
@@ -908,25 +892,30 @@ function LearnMode() {
             className="card border-0 rounded-4 p-3 mb-4 shadow-sm"
             style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--surface-border)' }}
           >
-            <div className="d-flex justify-content-between align-items-center mb-3">
-              <div className="d-flex align-items-center gap-2">
+            <div className="study-toolbar d-flex flex-wrap gap-1 justify-content-between align-items-center mb-3">
+              <div className="d-flex align-items-center gap-1 gap-sm-2">
                 <button className="btn btn-mobile-chip chip-slate d-flex align-items-center gap-1.5" onClick={handleExit}>
                   <ArrowLeft size={14} /> <span>Thoát</span>
                 </button>
                 <button className="btn btn-icon-soft chip-primary" onClick={toggleFullscreen} title="Toàn màn hình">
                   {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                 </button>
+                <button type="button" className="study-clock btn btn-mobile-chip chip-slate"
+                  aria-label={showTime ? 'Ẩn thời gian học' : 'Hiện thời gian học'} aria-pressed={showTime}
+                  onClick={() => setShowTime(!showTime)}>
+                  <Clock size={16} aria-hidden="true" /> {showTime && <span>{studyTime}</span>}
+                </button>
               </div>
 
-              <div className="d-flex align-items-center gap-3 fw-bold text-muted">
+              <div className="d-flex align-items-center gap-1 gap-sm-3 fw-bold text-muted">
                 <AnimatePresence>
                   {streak > 0 && (
                     <motion.div
                       key={`streak-${streak}`}
-                      initial={{ scale: 0.8, opacity: 0, y: 10 }}
+                      initial={reducedMotion ? false : { scale: 0.8, opacity: 0, y: 10 }}
                       animate={{ scale: 1, opacity: 1, y: 0 }}
-                      exit={{ scale: 0.5, opacity: 0 }}
-                      transition={{ type: 'spring', stiffness: 420, damping: 24, mass: 0.7 }}
+                      exit={reducedMotion ? undefined : { scale: 0.5, opacity: 0 }}
+                      transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 24, mass: 0.7 }}
                       className="d-flex align-items-center rounded-pill shadow-sm overflow-hidden border"
                       style={{
                         height: '40px',
@@ -936,7 +925,7 @@ function LearnMode() {
                       }}
                     >
                       <div
-                        className="px-3 h-100 d-flex align-items-center fw-black fs-6 text-white"
+                        className="px-2 px-sm-3 h-100 d-flex align-items-center fw-black fs-6 text-white"
                         style={{
                           background:
                             streak >= 5
@@ -958,7 +947,7 @@ function LearnMode() {
                                 scaleY: isActive ? 1.6 : 1,
                                 backgroundColor: isActive ? (streak >= 5 ? '#ff4757' : '#ffa502') : 'var(--surface-border)',
                               }}
-                              transition={{ duration: 0.2 }}
+                              transition={{ duration: reducedMotion ? 0 : 0.2 }}
                               className="rounded-pill"
                               style={{ height: '6px', flexGrow: 1 }}
                             />
@@ -978,9 +967,14 @@ function LearnMode() {
                 role="progressbar"
                 initial={{ width: 0 }}
                 animate={{ width: `${progressPercent}%` }}
-                transition={{ duration: 0.4, ease: 'easeOut' }}
+                transition={{ duration: reducedMotion ? 0 : 0.4, ease: 'easeOut' }}
               />
             </div>
+            <label className="study-switch form-switch">
+              <input className="form-check-input" type="checkbox" role="switch" checked={autoRead}
+                onChange={(event) => setAutoRead(event.target.checked)} />
+              Tự đọc câu hỏi
+            </label>
           </div>
         )}
 
@@ -988,7 +982,7 @@ function LearnMode() {
           {isFinished ? (
             <motion.div
               key="finished"
-              initial={{ scale: 0.9, opacity: 0, y: 20 }}
+              initial={reducedMotion ? false : { scale: 0.9, opacity: 0, y: 20 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
               transition={{ type: 'spring', stiffness: 380, damping: 28, mass: 0.8 }}
               className="card shadow-lg border-0 p-5 rounded-4 mx-auto text-center"
@@ -1006,7 +1000,7 @@ function LearnMode() {
               <p className="fs-6 text-muted mb-4">Bạn vừa hoàn thành một phiên học rất chất lượng.</p>
 
               <div className="row g-3 mb-4">
-                <div className="col-6">
+                <div className="col-6 col-sm-4">
                   <div
                     className="p-3.5 rounded-4 h-100 text-center"
                     style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--surface-border)' }}
@@ -1020,7 +1014,7 @@ function LearnMode() {
                     <span className="fw-bold text-muted" style={{ fontSize: '0.72rem' }}>CHUỖI DÀI NHẤT</span>
                   </div>
                 </div>
-                <div className="col-6">
+                <div className="col-6 col-sm-4">
                   <div
                     className="p-3.5 rounded-4 h-100 text-center"
                     style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--surface-border)' }}
@@ -1032,6 +1026,12 @@ function LearnMode() {
                     <span className="fw-bold text-muted" style={{ fontSize: '0.72rem' }}>ĐIỂM KINH NGHIỆM</span>
                   </div>
                 </div>
+                <div className="col-12 col-sm-4">
+                  <div className="study-time-summary rounded-4 h-100">
+                    <strong><Clock size={18} aria-hidden="true" /> {studyTime}</strong>
+                    <span>Tổng thời gian học</span>
+                  </div>
+                </div>
               </div>
               <button className="btn btn-primary btn-touch w-100 py-3 fw-bold" onClick={handleExit}>
                 Hoàn thành & Quay lại
@@ -1039,21 +1039,21 @@ function LearnMode() {
             </motion.div>
           ) : (
             <motion.div
-              key={`${currentRoundIndex}-${mode}-${currentWordIndex}`}
-              initial={{ opacity: 0, x: 24 }}
+              key="study-question"
+              initial={reducedMotion ? false : { opacity: 0, x: 24 }}
               animate={
                 isShaking
                   ? { x: [-10, 10, -10, 10, 0], transition: { duration: 0.35 } }
                   : { opacity: 1, x: 0, y: 0 }
               }
-              exit={{ opacity: 0, x: -24 }}
+              exit={reducedMotion ? undefined : { opacity: 0, x: -24 }}
               transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               className={`card shadow-sm border-0 rounded-4 ${streak >= 5 ? 'fever-card-glow' : ''}`}
               style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--surface-border)' }}
             >
               <div className="card-body p-4 p-md-5">
                 {feedback ? (
-                  <div className="text-center">
+                  <div className="text-center" ref={feedbackRef}>
                     <h5 className="text-danger fw-bold mb-4 d-flex justify-content-center align-items-center gap-2">
                       <XCircle size={20} className="text-danger" />
                       <span>Chưa chính xác! Từ này sẽ được hỏi lại.</span>
@@ -1124,6 +1124,7 @@ function LearnMode() {
 
                     <div className="d-flex justify-content-center align-items-center gap-3 mb-4">
                       <h3
+                        aria-live="polite" aria-atomic="true"
                         className="fw-bold m-0"
                         style={{ color: 'var(--text-main)', fontSize: 'clamp(1.8rem, 6vw, 2.5rem)' }}
                       >
@@ -1153,7 +1154,7 @@ function LearnMode() {
                               onClick={() => handleChoiceSubmit(opt)}
                             >
                               <motion.span
-                                animate={isCorrectSelected ? { scale: [1, 1.35, 1] } : { scale: 1 }}
+                                animate={isCorrectSelected && !reducedMotion ? { scale: [1, 1.35, 1] } : { scale: 1 }}
                                 transition={{ duration: 0.24 }}
                                 className="badge d-flex align-items-center justify-content-center"
                                 style={{
@@ -1177,27 +1178,47 @@ function LearnMode() {
                           <button
                             className="btn btn-link text-muted fw-bold text-decoration-none border-0 d-inline-flex align-items-center gap-1.5"
                             onClick={handleDontKnow}
+                            aria-keyshortcuts="Alt+K"
                           >
                             <HelpCircle size={15} />
-                            <span>Tôi chưa nhớ câu này</span>
+                            <span>Tôi chưa nhớ câu này</span> <kbd>Alt+K</kbd>
                           </button>
                         </div>
                       </div>
                     ) : (
-                      <form onSubmit={handleTypeSubmit} className="mt-4">
+                      <div className="mt-4">
                         <div className="position-relative mb-4">
                           <input
                             ref={typingInputRef}
-                            key={`typing-input-${currentRoundIndex}-${currentWordIndex}`}
+                            aria-label={`Nhập ${getBackLabel().toLowerCase()}`}
                             type="text"
                             className="form-control form-control-lg text-center py-3.5 fw-bold shadow-sm"
                             placeholder={`Nhập ${getBackLabel().toLowerCase()} vào đây...`}
                             value={inputText}
-                            onChange={(e) => {
-                              // Chặn hoàn toàn onChange rò rỉ từ thẻ cũ đang chạy animation thoát hoặc lúc đang khóa IME
-                              if (inputLockRef.current) return;
-                              if (typingInputRef.current && e.target !== typingInputRef.current) return;
-                              setInputText(e.target.value);
+                            onCompositionStart={() => { composing.current = true; discardCompositionTail.current = false; }}
+                            onCompositionEnd={(event) => {
+                              composing.current = false;
+                              lastComposition.current = event.data;
+                            }}
+                            onBlur={() => { composing.current = false; }}
+                            onChange={(event) => {
+                              const native = event.nativeEvent;
+                              if (discardCompositionTail.current && (native.isComposing || /composition/i.test(native.inputType) ||
+                                  (!native.inputType && native.data && native.data === lastComposition.current))) {
+                                event.currentTarget.value = inputText;
+                                return;
+                              }
+                              discardCompositionTail.current = false;
+                              setInputText(event.target.value);
+                            }}
+                            onKeyDown={(event) => {
+                              if (composing.current || isImeEvent(event)) return;
+                              if (event.key !== 'Enter') {
+                                if (event.key.length === 1) discardCompositionTail.current = false;
+                                return;
+                              }
+                              event.preventDefault();
+                              if (!event.repeat) handleTypeSubmit();
                             }}
                             autoComplete="off"
                             autoCorrect="off"
@@ -1219,17 +1240,20 @@ function LearnMode() {
                             type="button"
                             className="btn btn-light btn-touch w-50 py-3 fs-5 fw-bold"
                             onClick={handleDontKnow}
+                            aria-keyshortcuts="Alt+K"
                           >
-                            Bỏ qua
+                            Bỏ qua <kbd>Alt+K</kbd>
                           </button>
                           <button
-                            type="submit"
+                            type="button"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={handleTypeSubmit}
                             className="btn btn-primary btn-touch w-50 py-3 fs-5 fw-bold"
                           >
                             Kiểm tra
                           </button>
                         </div>
-                      </form>
+                      </div>
                     )}
                   </div>
                 )}

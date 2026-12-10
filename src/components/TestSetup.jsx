@@ -24,6 +24,8 @@ function TestSetup({
   poolSize,
   questionFormat,
   setQuestionFormat,
+  autoAdvance,
+  setAutoAdvance,
   isReversed,
   setIsReversed,
   kanjiFront,
@@ -364,6 +366,14 @@ function TestSetup({
               })}
             </div>
           </div>
+
+          {(questionFormat === 'choice' || questionFormat === 'mixed') && (
+            <label className="study-switch form-switch">
+              <input type="checkbox" role="switch" className="form-check-input" checked={autoAdvance}
+                onChange={(event) => setAutoAdvance(event.target.checked)} />
+              Tự chuyển câu sau khi chọn đáp án
+            </label>
+          )}
 
           {/* KHU VỰC 4: KỸ NĂNG & DẠNG CÂU HỎI */}
           {questionFormat === 'comprehensive' ? <div className="test-lobby-card comprehensive-pool-info" role="status">

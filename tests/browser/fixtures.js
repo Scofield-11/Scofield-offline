@@ -20,7 +20,7 @@ export const fixtureVocabs = [
   { id: 30, set_id: 5, word: '学', language: 'ja', examples: [{ word: '学ぶ', meaning: 'học' }] },
 ];
 
-export async function seed(page) {
+export async function seed(page, { sets = fixtureSets, vocabs = fixtureVocabs } = {}) {
   await page.route('**/*.supabase.co/**', (route) => route.abort());
   await page.addInitScript(({ sets, vocabs }) => {
     if (!localStorage.getItem('qa_seeded')) {
@@ -33,7 +33,7 @@ export async function seed(page) {
     // Keep browser tests local; no auth token or cloud sync key is installed.
     window.speechSynthesis.speak = () => {};
     Element.prototype.requestFullscreen = () => Promise.reject(new Error('CSS fullscreen for deterministic viewport checks'));
-  }, { sets: fixtureSets, vocabs: fixtureVocabs });
+  }, { sets, vocabs });
 }
 
 export async function selectSet(page, title) {

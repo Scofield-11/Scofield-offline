@@ -6,7 +6,9 @@ import confetti from 'canvas-confetti';
 import api from '../api/axiosConfig';
 import SetSelector from './SetSelector';
 import GameModeSelector from './GameModeSelector';
-import { motion, AnimatePresence } from 'framer-motion';
+import { useReducedMotion } from 'framer-motion';
+import AccessibleModal from './AccessibleModal';
+import { dealMatchCards, dealMatchStages, splitMatchStages } from '../utils/matchStages';
 import {
   Maximize2,
   Minimize2,
@@ -17,17 +19,19 @@ import {
   FolderOpen,
   ArrowRight,
   ArrowLeft,
-  AlertTriangle,
+  X,
   BookOpen,
-  Layers,
   Check,
   Compass,
 } from 'lucide-react';
 
+const boardCapacity = () => window.matchMedia('(max-width: 767px)').matches ? 4 : 8;
+
 function MatchMode() {
   const { sets, setSets, loading, fetchSets } = useContext(VocabContext);
   const [selectedSetId, setSelectedSetId] = useState('');
-  const [difficulty, setDifficulty] = useState(6); 
+  const [sizeChoice, setSizeChoice] = useState(6);
+  const reducedMotion = useReducedMotion();
 
   const targetSets = React.useMemo(() => {
     if (!sets || sets.length === 0) return [];
@@ -62,6 +66,9 @@ function MatchMode() {
   const containerRef = useRef(null);
   
   const [showExitModal, setShowExitModal] = useState(false);
+  const totalCardsCount = targetSets.reduce((sum, set) =>
+    sum + (set.vocab_count ?? set.vocabularies?.length ?? 0), 0);
+  const difficulty = sizeChoice === 'all' ? totalCardsCount : Math.min(sizeChoice, totalCardsCount);
 
   useEffect(() => { fetchSets(); }, [fetchSets]);
 
@@ -72,14 +79,26 @@ function MatchMode() {
   
   const [isStarted, setIsStarted] = useState(false);
   const [cards, setCards] = useState([]);
-  const [selectedCards, setSelectedCards] = useState([]);
+  const [selected, setSelected] = useState(null);
   const [matchedIds, setMatchedIds] = useState([]);
-  const [errorCards, setErrorCards] = useState([]); 
-  const [successCards, setSuccessCards] = useState([]); 
-  const [isAnimating, setIsAnimating] = useState(false); 
+  const [errorCards, setErrorCards] = useState([]);
+  const [stages, setStages] = useState([]);
+  const [stageIndex, setStageIndex] = useState(0);
+  const [completedPairs, setCompletedPairs] = useState(0);
+  const [sessionSize, setSessionSize] = useState(0);
+  const [stageNumber, setStageNumber] = useState(1);
   const [timeElapsed, setTimeElapsed] = useState(0);
   const [isFinished, setIsFinished] = useState(false);
-  const [isWrongMatch, setIsWrongMatch] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const poolRef = useRef([]);
+  const launchRef = useRef(null);
+  const stageCapacity = useRef(0);
+  const stageComplete = cards.length > 0 && matchedIds.length * 2 === cards.length;
+
+  useEffect(() => {
+    setStarting(false);
+    return () => { launchRef.current = null; };
+  }, [selectedSetId, sizeChoice, gameMode, kanjiMatchA, kanjiMatchB, isReversed]);
 
   const vibrate = (pattern) => { if (navigator.vibrate) navigator.vibrate(pattern); };
 
@@ -148,49 +167,70 @@ function MatchMode() {
   }, []);
 
   useEffect(() => {
-    let interval;
-    if (isStarted && !isFinished) {
-      interval = setInterval(() => {
-        setTimeElapsed(prev => {
-          if (gameMode === 'challenge') {
-            if (prev <= 1) { setIsFinished(true); return 0; }
-            return prev - 1;
-          }
-          return prev + 1;
-        });
-      }, 1000);
-    }
+    if (!isStarted || isFinished) return;
+    const start = performance.now();
+    const interval = setInterval(() => {
+      const seconds = Math.floor((performance.now() - start) / 1000);
+      setTimeElapsed(gameMode === 'challenge' ? Math.max(0, 60 - seconds) : seconds);
+      if (gameMode === 'challenge' && seconds >= 60) setIsFinished(true);
+    }, 1000);
     return () => clearInterval(interval);
   }, [isStarted, isFinished, gameMode]);
 
   useEffect(() => {
-    if (cards.length > 0 && matchedIds.length === cards.length / 2) {
-      if (gameMode === 'challenge') generateCards(); 
-      else {
-        setIsFinished(true);
-        confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 } });
-        vibrate([100, 50, 100, 50, 200]);
-        const key = `matchBest_${selectedSetId}_${cards.length / 2}_${currentContentType}`;
-        if (!bestTime || timeElapsed < bestTime) {
-          localStorage.setItem(key, timeElapsed);
-          setBestTime(timeElapsed);
-          toast.success(`Kỷ lục mới: ${timeElapsed} giây!`);
-        }
-      }
-    }
-  }, [matchedIds, cards, gameMode, timeElapsed, bestTime, selectedSetId, currentContentType]);
-
-  useEffect(() => {
-    if (isFinished && gameMode === 'challenge') {
-      confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 } });
-      vibrate([100, 50, 100, 50, 200]);
-      if (!highScore || score > highScore) {
-        localStorage.setItem(`matchScore_${selectedSetId}_${currentContentType}`, score);
+    if (!isStarted || !isFinished) return;
+    setShowExitModal(false);
+    if (!reducedMotion) confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 } });
+    vibrate([100, 50, 100, 50, 200]);
+    if (gameMode === 'challenge') {
+      const key = `matchScore_${selectedSetId}_${currentContentType}`;
+      const record = localStorage.getItem(key);
+      if (record === null || score > Number(record)) {
+        localStorage.setItem(key, String(score));
         setHighScore(score);
         toast.success(`Điểm cao mới: ${score} điểm!`);
       }
+    } else {
+      const key = `matchBest_${selectedSetId}_${sessionSize}_${currentContentType}`;
+      const record = localStorage.getItem(key);
+      if (record === null || timeElapsed < Number(record)) {
+        localStorage.setItem(key, String(timeElapsed));
+        setBestTime(timeElapsed);
+        toast.success(`Kỷ lục mới: ${timeElapsed} giây!`);
+      }
     }
-  }, [isFinished, gameMode, score, highScore, selectedSetId, currentContentType]);
+  }, [isStarted, isFinished, gameMode, score, timeElapsed, selectedSetId, sessionSize, currentContentType, reducedMotion]);
+
+  useEffect(() => {
+    if (!isStarted || isFinished || !stageComplete || showExitModal) return;
+    const timer = setTimeout(() => {
+      let nextIndex = stageIndex + 1;
+      let nextStages = stages;
+      const capacity = boardCapacity();
+      if (nextIndex >= stages.length) {
+        nextStages = dealMatchStages(poolRef.current, sessionSize, capacity);
+        nextIndex = 0;
+      } else if (capacity !== stageCapacity.current) {
+        const remaining = stages.slice(nextIndex).flat();
+        nextStages = [...stages.slice(0, nextIndex), ...splitMatchStages(remaining, capacity)];
+      }
+      stageCapacity.current = capacity;
+      setStages(nextStages);
+      setCompletedPairs(count => count + matchedIds.length);
+      setStageNumber(number => number + 1);
+      setStageIndex(nextIndex);
+      setCards(dealMatchCards(nextStages[nextIndex]));
+      setMatchedIds([]);
+      setErrorCards([]);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [isStarted, isFinished, stageComplete, showExitModal, stages, stageIndex, matchedIds.length, sessionSize]);
+
+  useEffect(() => {
+    if (!errorCards.length) return;
+    const timer = setTimeout(() => setErrorCards([]), 320);
+    return () => clearTimeout(timer);
+  }, [errorCards]);
 
   const getCardTexts = (vocab) => {
     let faceA = currentContentType === 'kanji' ? kanjiMatchA : (hasFourFields ? (kanjiMatchA === 'kanji' ? 'word' : kanjiMatchA) : (isReversed ? 'meaning' : 'word'));
@@ -201,118 +241,84 @@ function MatchMode() {
     return [vocab[faceA] || "", vocab[faceB] || ""];
   };
 
-  const generateCards = async () => {
-    if (targetSets.length === 0) {
-      toast.warning("Không có học phần nào phù hợp!");
-      return false;
+  const startGame = async () => {
+    if (starting || !targetSets.length) return;
+    const launch = Symbol();
+    launchRef.current = launch;
+    setStarting(true);
+    try {
+      const fullSets = await Promise.all(targetSets.map(async (set) => {
+        if (set.vocabularies?.length) return set;
+        return (await api.get(`/sets/${set.id}`)).data;
+      }));
+      if (launch !== launchRef.current) return;
+      setSets(prev => prev.map(set => fullSets.find(full => full.id === set.id) || set));
+      const pool = fullSets.flatMap(set => (set.vocabularies || []).map(getCardTexts));
+      if (pool.length < 2) return toast.warning('Học phần cần ít nhất 2 từ để ghép thẻ.');
+      const count = sizeChoice === 'all' ? pool.length : Math.min(sizeChoice, pool.length);
+      stageCapacity.current = boardCapacity();
+      const nextStages = dealMatchStages(pool, count, stageCapacity.current);
+      poolRef.current = pool;
+      setStages(nextStages);
+      setSessionSize(count);
+      setStageIndex(0);
+      setStageNumber(1);
+      setCompletedPairs(0);
+      setCards(dealMatchCards(nextStages[0]));
+      setMatchedIds([]);
+      setSelected(null);
+      setErrorCards([]);
+      setTimeElapsed(gameMode === 'challenge' ? 60 : 0);
+      setScore(0);
+      setCombo(0);
+      setLastMatchTime(null);
+      setIsFinished(false);
+      setIsStarted(true);
+      if (!isStarted) setIsFullscreen(true);
+    } catch {
+      if (launch === launchRef.current) toast.error('Không tải được học phần. Vui lòng thử lại.');
+    } finally {
+      if (launch === launchRef.current) setStarting(false);
     }
-
-    const fullSets = await Promise.all(targetSets.map(async (s) => {
-      if (s.vocabularies && s.vocabularies.length > 0) return s;
-      try {
-        const res = await api.get(`/sets/${s.id}`);
-        return res.data;
-      } catch (e) { return s; }
-    }));
-    
-    setSets(prev => prev.map(p => fullSets.find(fs => fs.id === p.id) || p));
-    const pool = fullSets.flatMap(s => s.vocabularies || []);
-
-    if (pool.length < 2) {
-      toast.warning(`Học phần này cần ít nhất 2 thẻ (từ vựng) để chơi ghép thẻ!`);
-      return false;
-    }
-
-    const actualDifficulty = Math.min(difficulty, pool.length);
-    const pivotIndex = Math.floor(Math.random() * pool.length);
-    const pivotWord = pool[pivotIndex];
-    
-    const scoredPool = pool.map(v => {
-      let sc = v.id === pivotWord.id ? 999 : 0;
-      const currentText = currentContentType === 'kanji' ? pivotWord[kanjiMatchA] : pivotWord.word;
-      const vText = currentContentType === 'kanji' ? v[kanjiMatchA] : v.word;
-      if (currentText && vText) {
-        currentText.split('').forEach(c => { if (vText.includes(c)) sc += 1; });
-      }
-      return { ...v, score: sc + Math.random() };
-    }).sort((a, b) => b.score - a.score);
-    
-    const initialCards = [];
-    scoredPool.slice(0, actualDifficulty).forEach(vocab => {
-      const [text1, text2] = getCardTexts(vocab);
-      initialCards.push({ id: `cardA-${vocab.id}-${Date.now()}`, matchId: vocab.id, text: text1 });
-      initialCards.push({ id: `cardB-${vocab.id}-${Date.now()}`, matchId: vocab.id, text: text2 });
-    });
-    setCards(initialCards.sort(() => 0.5 - Math.random()));
-    setMatchedIds([]);
-    return true;
   };
 
-  const startGame = async () => {
-    const success = await generateCards();
-    if (!success) return;
-
-    setSelectedCards([]);
-    setErrorCards([]);
-    setSuccessCards([]);
-    setIsAnimating(false);
-    setTimeElapsed(gameMode === 'challenge' ? 60 : 0);
-    setScore(0);
-    setCombo(0);
-    setLastMatchTime(null);
-    setIsFinished(false);
-    setIsStarted(true);
-    if (!isFullscreen) toggleFullscreen();
+  const leaveGame = () => {
+    launchRef.current = null;
+    setStarting(false);
+    setShowExitModal(false);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (document.webkitFullscreenElement) document.webkitExitFullscreen?.();
+    setIsFullscreen(false);
+    setIsStarted(false);
   };
 
   const handleCardClick = (card) => {
-    if (isAnimating || matchedIds.includes(card.matchId) || selectedCards.length === 2 || selectedCards.find(c => c.id === card.id)) return;
+    if (stageComplete || isFinished || showExitModal || matchedIds.includes(card.pair)) return;
     vibrate(20);
-
-    const newSelected = [...selectedCards, card];
-    setSelectedCards(newSelected);
-
-    if (newSelected.length === 2) {
-      setIsAnimating(true); 
-      if (newSelected[0].matchId === newSelected[1].matchId) {
-        vibrate(50);
-        const now = Date.now();
-        let newCombo = 1;
-        if (lastMatchTime && (now - lastMatchTime < 2500)) newCombo = combo + 1; 
-        
-        setCombo(newCombo);
-        setScore(s => s + (10 * newCombo));
-        setLastMatchTime(now);
-        setSuccessCards([newSelected[0].id, newSelected[1].id]);
-
-        setTimeout(() => {
-          setMatchedIds(prev => [...prev, newSelected[0].matchId]);
-          setSelectedCards([]);
-          setSuccessCards([]);
-          setIsAnimating(false); 
-        }, 500);
-      } else {
-        vibrate([200, 100, 200]);
-        setCombo(0); 
-        setErrorCards([newSelected[0].id, newSelected[1].id]);
-        setIsWrongMatch(true); // Kích hoạt chớp đỏ màn hình
-        setTimeout(() => setIsWrongMatch(false), 400);
-
-        setTimeout(() => {
-          setSelectedCards([]);
-          setErrorCards([]);
-          setIsAnimating(false); 
-        }, 800);
-      }
+    setErrorCards([]);
+    if (!selected) {
+      setSelected(card);
+      return;
+    }
+    setSelected(null);
+    if (selected.id === card.id) return;
+    if (selected.pair !== card.pair) {
+      setCombo(0);
+      setErrorCards([selected.id, card.id]);
+      vibrate([60, 40, 60]);
+      return;
+    }
+    vibrate(50);
+    const now = Date.now();
+    const nextCombo = lastMatchTime !== null && now - lastMatchTime < 2500 ? combo + 1 : 1;
+    setCombo(nextCombo);
+    setLastMatchTime(now);
+    setScore(value => value + 10 * nextCombo);
+    setMatchedIds(previous => [...previous, card.pair]);
+    if (gameMode === 'normal' && completedPairs + matchedIds.length + 1 === sessionSize) {
+      setIsFinished(true);
     }
   };
-
-  const totalCardsCount = React.useMemo(() => {
-    return targetSets.reduce(
-      (sum, s) => sum + (s.vocab_count || (s.vocabularies ? s.vocabularies.length : 0)),
-      0
-    );
-  }, [targetSets]);
 
   const currentSetDisplayTitle = React.useMemo(() => {
     const idStr = String(selectedSetId);
@@ -526,12 +532,17 @@ function MatchMode() {
                   <button
                     key={num}
                     type="button"
-                    className={`test-lobby-pill ${difficulty === num ? 'active' : ''}`}
-                    onClick={() => setDifficulty(num)}
+                    className={`test-lobby-pill ${sizeChoice === num && num <= totalCardsCount ? 'active' : ''}`}
+                    disabled={num > totalCardsCount}
+                    aria-pressed={sizeChoice === num && num <= totalCardsCount}
+                    onClick={() => setSizeChoice(num)}
                   >
                     {num} cặp ({num * 2} thẻ)
                   </button>
                 ))}
+                <button type="button" className={`test-lobby-pill ${sizeChoice === 'all' || sizeChoice > totalCardsCount ? 'active' : ''}`}
+                  disabled={totalCardsCount < 2} aria-pressed={sizeChoice === 'all' || sizeChoice > totalCardsCount}
+                  onClick={() => setSizeChoice('all')}>Tất cả ({totalCardsCount} cặp)</button>
               </div>
             </div>
           </div>
@@ -673,7 +684,7 @@ function MatchMode() {
                     type="button"
                     className="test-lobby-cta-btn"
                     onClick={startGame}
-                    disabled={totalCardsCount === 0}
+                    disabled={starting || totalCardsCount < 2}
                   >
                     <Gamepad2 size={18} strokeWidth={2.2} />
                     <span>Bắt đầu ván đấu</span>
@@ -689,116 +700,40 @@ function MatchMode() {
   }
 
   return (
-    <div className={`container-fluid py-4 text-center transition-all ${isFullscreen ? 'bg-light mobile-fullscreen pt-4' : ''}`} ref={containerRef} style={isFullscreen ? { minHeight: '100vh', overflowY: 'auto' } : {}}>
-      
-      <AnimatePresence>
-        {showExitModal && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            className="set-sheet-backdrop"
-            style={{ zIndex: 9999 }}
-            onClick={() => setShowExitModal(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 12 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 10 }}
-              className="card border-0 shadow-lg rounded-4 p-4 text-center"
-              style={{
-                width: '90%',
-                maxWidth: '400px',
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--surface-border)',
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="d-flex justify-content-center mb-2">
-                <div
-                  className="d-flex align-items-center justify-content-center rounded-circle"
-                  style={{ width: '56px', height: '56px', background: 'rgba(239, 68, 68, 0.12)' }}
-                >
-                  <AlertTriangle size={28} className="text-danger" />
-                </div>
-              </div>
-              <h5 className="fw-bold text-danger mb-2">Cảnh báo</h5>
-              <p className="mb-4 fs-6" style={{ color: 'var(--text-secondary)' }}>
-                Bạn đang trong ván chơi. Nếu thoát bây giờ sẽ mất toàn bộ tiến trình và điểm số. Bạn có chắc chắn muốn thoát?
-              </p>
-              <div className="d-flex gap-3">
-                <button
-                  className="btn btn-danger btn-touch fw-bold w-50 py-2 rounded-3"
-                  onClick={() => {
-                    setShowExitModal(false);
-                    setIsStarted(false);
-                    setIsFullscreen(false);
-                  }}
-                >
-                  Thoát luôn
-                </button>
-                <button
-                  className="btn btn-light btn-touch fw-bold w-50 py-2 rounded-3"
-                  onClick={() => setShowExitModal(false)}
-                >
-                  Tiếp tục
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <div className="mx-auto" style={{ maxWidth: '900px', width: '100%' }}>
-        <div className="d-flex justify-content-between align-items-center mb-4">
-          <button className="btn-icon-soft chip-slate" onClick={toggleFullscreen} title="Toàn màn hình">
+    <div className={`match-arena ${isFullscreen ? 'match-arena-fullscreen' : ''}`} ref={containerRef}>
+      {showExitModal && !isFinished && (
+        <AccessibleModal title="Thoát ván đấu?" onClose={() => setShowExitModal(false)}>
+          <p>Tiến trình và điểm của ván đang chơi sẽ bị hủy.</p>
+          <div className="d-flex gap-3">
+            <button className="btn btn-danger btn-touch flex-fill" onClick={leaveGame}>Thoát luôn</button>
+            <button className="btn btn-light btn-touch flex-fill" onClick={() => setShowExitModal(false)}>Tiếp tục</button>
+          </div>
+        </AccessibleModal>
+      )}
+      <div className="match-arena-content">
+        <header className="match-toolbar">
+          <button className="btn-icon-soft chip-slate" onClick={toggleFullscreen} title="Toàn màn hình" aria-pressed={isFullscreen}>
             {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
           </button>
-
-          <h4 className="fw-bold m-0 text-center flex-grow-1" style={{ color: 'var(--text-main)' }}>
-            {gameMode === 'challenge' ? 'Còn lại: ' : 'Thời gian: '}
-            <span className={gameMode === 'challenge' && timeElapsed <= 10 ? 'text-danger shake d-inline-block' : 'text-primary'}>
-              {timeElapsed}s
-            </span>
-          </h4>
-
-          <button className="btn btn-mobile-chip chip-slate d-flex align-items-center gap-1" onClick={() => setShowExitModal(true)}>
-            <ArrowLeft size={14} /> <span>Thoát</span>
-          </button>
-        </div>
-
-        {gameMode === 'challenge' && (
-          <div className="mb-4 d-flex flex-column align-items-center gap-2 position-relative">
-            <div className="d-flex align-items-center gap-3">
-              <h4
-                className="fw-bold m-0 border px-4 py-2 rounded-pill shadow-sm"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--surface-border)',
-                  color: 'var(--text-main)',
-                }}
-              >
-                Điểm: <span className="text-success">{score}</span>
-              </h4>
-              {combo > 1 && (
-                <div className="position-relative">
-                  <span className="badge rounded-pill bg-danger fs-5 px-3 py-2 shadow-sm streak-glow d-inline-flex align-items-center gap-1.5">
-                    <span>Combo x{combo}</span>
-                    <Flame size={16} />
-                  </span>
-                  <div className="position-absolute top-100 start-50 translate-middle-x mt-2 w-100 overflow-hidden rounded-pill" style={{ height: '6px', backgroundColor: 'rgba(220,53,69,0.2)' }}>
-                    <div key={combo} className="bg-danger h-100 combo-timer-bar rounded-pill"></div>
-                  </div>
-                </div>
-              )}
-            </div>
+          <div className="match-progress">
+            <strong role="status">Màn {stageNumber}{gameMode === 'normal' && `/${stages.length}`}</strong>
+            <span>{completedPairs + matchedIds.length}{gameMode === 'normal' && `/${sessionSize}`} cặp</span>
           </div>
-        )}
+          <span className="match-clock" aria-label={gameMode === 'challenge' ? 'Thời gian còn lại' : 'Thời gian'}>
+            <Timer size={16} aria-hidden="true" /> {timeElapsed}s
+          </span>
+          <button className="btn btn-mobile-chip chip-slate" onClick={isFinished ? leaveGame : () => setShowExitModal(true)}>
+            <ArrowLeft size={14} /> Thoát
+          </button>
+        </header>
+        {gameMode === 'challenge' && <div className="match-score">
+          <span>Điểm <strong>{score}</strong></span>
+          {combo > 1 && <span><Flame size={15} aria-hidden="true" /> Combo ×{combo}</span>}
+        </div>}
 
         {isFinished ? (
           <div
-            className="card shadow-lg border-0 p-5 mt-4 rounded-4 mx-auto text-center"
+            className="match-result card shadow-sm border-0 rounded-4 mx-auto text-center"
             style={{
               maxWidth: '600px',
               backgroundColor: 'var(--bg-surface)',
@@ -832,115 +767,30 @@ function MatchMode() {
               className={`btn btn-touch mt-2 fw-bold w-100 py-3 ${
                 gameMode === 'challenge' ? 'btn-danger text-white' : 'btn-primary'
               }`}
-              onClick={startGame}
+              onClick={startGame} disabled={starting}
             >
               Chơi lại
             </button>
           </div>
         ) : (
-          <motion.div 
-            animate={isWrongMatch ? { x: [-10, 10, -10, 10, 0], transition: { duration: 0.4 } } : {}}
-            className={`row g-3 px-2 ${isWrongMatch ? 'screen-flash-error rounded-4' : ''}`}
-          >
-            {cards.map((card, index) => {
-              const isSelected = selectedCards.some(c => c.id === card.id) && !successCards.includes(card.id);
-              const isMatched = matchedIds.includes(card.matchId);
-              const isError = errorCards.includes(card.id);
-              const isSuccess = successCards.includes(card.id);
-
-              let cardClasses = '';
-              let cardStyles = {
-                cursor: isMatched ? 'default' : 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: 'var(--bg-surface)',
-                border: '2px solid var(--surface-border)',
-                pointerEvents: isMatched ? 'none' : 'auto',
-                position: 'relative',
-                overflow: 'hidden',
-                transition: 'border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease',
-              };
-
-              if (window.innerWidth > 768) {
-                cardStyles.minHeight = '120px';
-              }
-
-              if (isSelected) {
-                cardClasses = 'match-card-selected text-white';
-                cardStyles.background = 'linear-gradient(135deg, #7c3aed 0%, #4f46e5 100%)';
-                cardStyles.color = '#ffffff';
-                cardStyles.border = '3px solid #fde047';
-                cardStyles.boxShadow =
-                  '0 0 0 4px rgba(139, 92, 246, 0.38), 0 10px 24px -4px rgba(109, 40, 217, 0.55)';
-              } else if (isError) {
-                cardClasses = 'match-card-error text-white';
-                cardStyles.background = 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)';
-                cardStyles.color = '#ffffff';
-                cardStyles.border = '3px solid #fecaca';
-                cardStyles.boxShadow = '0 0 0 4px rgba(239, 68, 68, 0.35)';
-              } else if (isSuccess) {
-                cardClasses = 'match-card-matched text-white';
-                cardStyles.background = 'linear-gradient(135deg, #10b981 0%, #059669 100%)';
-                cardStyles.color = '#ffffff';
-                cardStyles.border = '3px solid #a7f3d0';
-                cardStyles.boxShadow = '0 0 0 4px rgba(16, 185, 129, 0.35)';
-              }
-
+          <div className="match-board" key={stageNumber} aria-label={`Thẻ màn ${stageNumber}`}
+            aria-busy={stageComplete}>
+            {cards.map((card) => {
+              const isSelected = selected?.id === card.id;
+              const matched = matchedIds.includes(card.pair);
+              const error = errorCards.includes(card.id);
               return (
-                <div className="col-6 col-md-4 col-lg-3 d-flex" key={card.id}>
-                  <motion.div
-                    initial={{ opacity: 0, scale: 0.75, y: 15 }}
-                    animate={
-                      isMatched
-                        ? { scale: 0.7, opacity: 0, filter: 'blur(6px)', y: 0 }
-                        : isSuccess
-                        ? { opacity: 1, scale: 1.06, y: 0, filter: 'blur(0px)' }
-                        : isError
-                        ? { opacity: 1, scale: [1, 1.05, 0.95, 1], y: 0 }
-                        : isSelected
-                        ? { opacity: 1, scale: 1.04, y: -4, filter: 'blur(0px)' }
-                        : { opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }
-                    }
-                    transition={
-                      isMatched || isSuccess || isError || isSelected
-                        ? { type: 'spring', stiffness: 380, damping: 26, mass: 0.7 }
-                        : { delay: index * 0.025, type: 'spring', stiffness: 400, damping: 25 }
-                    }
-                    whileHover={!isSelected && !isSuccess && !isError && !isMatched ? { scale: 1.02 } : {}}
-                    whileTap={!isSelected && !isSuccess && !isError && !isMatched ? { scale: 0.95 } : {}}
-                    className={`card w-100 rounded-4 match-card-ratio ${cardClasses}`}
-                    style={cardStyles}
-                    onClick={() => handleCardClick(card)}
-                  >
-                    {isSelected && (
-                      <span
-                        className="position-absolute top-0 end-0 m-2 px-2 py-0 rounded-pill fw-bold"
-                        style={{
-                          fontSize: '0.65rem',
-                          backgroundColor: '#fde047',
-                          color: '#1e1b4b',
-                          boxShadow: '0 2px 6px rgba(0,0,0,0.25)',
-                        }}
-                      >
-                        ✓ Đang chọn
-                      </span>
-                    )}
-                    <div
-                      className="card-body d-flex align-items-center justify-content-center p-3 text-wrap text-center w-100"
-                      style={{
-                        fontSize: '1.15rem',
-                        fontWeight: 700,
-                        color: isSelected || isError || isSuccess ? '#ffffff' : 'var(--text-primary)',
-                      }}
-                    >
-                      {card.text}
-                    </div>
-                  </motion.div>
-                </div>
+                <button key={card.id} type="button" className="match-card-ratio"
+                  aria-pressed={isSelected} disabled={matched || stageComplete}
+                  data-matched={matched} data-error={error}
+                  title={card.text} onClick={() => handleCardClick(card)}>
+                  <span className="match-card-text">{card.text}</span>
+                  {isSelected && <Check className="match-card-mark" size={16} aria-hidden="true" />}
+                  {error && <X className="match-card-mark" size={16} aria-label="Chưa khớp" />}
+                </button>
               );
             })}
-          </motion.div>
+          </div>
         )}
       </div>
     </div>

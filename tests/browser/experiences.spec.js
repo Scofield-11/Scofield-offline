@@ -96,7 +96,7 @@ test('Hanzi controls, repeated positions, retry, cache and modal keyboard cleanu
   await expect(page.locator('.hanzi-status')).toContainText('6 nét');
   await page.getByRole('button', { name: 'Đóng', exact: true }).focus();
   await page.keyboard.press('Shift+Tab');
-  await expect(page.getByRole('link', { name: 'Giấy phép dữ liệu' })).not.toBeFocused(); // last focusable is audio, panel stays trapped
+  await expect(page.getByRole('button', { name: 'Nghe Nghĩa', exact: true })).toBeFocused();
   expect(await page.evaluate(() => document.querySelector('[role=dialog]').contains(document.activeElement))).toBe(true);
   await page.keyboard.press('Escape');
   for (let i = 0; i < 3; i++) {
@@ -253,7 +253,7 @@ test('Learn typing error after correct micro-reward shows the original word', as
   await page.locator('.learn-option-btn').click();
   const input = page.getByPlaceholder(/Nhập/);
   await expect(input).toBeVisible();
-  await page.waitForTimeout(75); // Existing Learn IME transition guard unlocks after 50ms.
+  await expect(input).toBeFocused();
   await input.fill('sai');
   await page.getByRole('button', { name: 'Kiểm tra', exact: true }).click();
   await expect(page.locator('.vocab-answer-feedback')).toContainText('sai');
